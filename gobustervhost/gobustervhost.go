@@ -20,13 +20,15 @@ import (
 
 // GobusterVhost is the main type to implement the interface
 type GobusterVhost struct {
-	options      *OptionsVhost
-	globalopts   *libgobuster.Options
-	http         *libgobuster.HTTPClient
-	domain       string
-	normalBody   []byte
-	abnormalBody []byte
-	once         sync.Once
+	options        *OptionsVhost
+	globalopts     *libgobuster.Options
+	http           *libgobuster.HTTPClient
+	domain         string
+	normalLength   int64
+	normalStatus   int
+	abnormalLength int64
+	abnormalStatus int
+	once           sync.Once
 }
 
 // New creates a new initialized GobusterDir
@@ -91,8 +93,13 @@ func (v *GobusterVhost) PreRun(ctx context.Context, _ *libgobuster.Progress) err
 		v.domain = v.options.URL.Host
 	}
 
-	// request default vhost for normalBody
-	_, _, _, body, err := v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{ReturnBody: true})
+	// request default vhost to establish a baseline status code and length.
+	// We intentionally do not compare response bodies: a target that embeds
+	// per-request-varying content (a timestamp, a CSRF token, a cache-buster)
+	// would never byte-match a one-time snapshot again, which would cause
+	// every single word to be reported as found. Status code + length is
+	// the same signal gobusterdir's own wildcard detection relies on.
+	statusCode, size, _, _, err := v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{})
 	if err != nil {
 		switch {
 		case errors.Is(err, io.EOF):
@@ -104,11 +111,12 @@ func (v *GobusterVhost) PreRun(ctx context.Context, _ *libgobuster.Progress) err
 		}
 		return fmt.Errorf("unable to connect to %s: %w", v.options.URL, err)
 	}
-	v.normalBody = body
+	v.normalStatus = statusCode
+	v.normalLength = size
 
-	// request non existent vhost for abnormalBody
+	// request non existent vhost to establish a baseline for the "not found" case
 	subdomain := fmt.Sprintf("%s.%s", uuid.New(), v.domain)
-	_, _, _, body, err = v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Host: subdomain, ReturnBody: true})
+	statusCode, size, _, _, err = v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Host: subdomain})
 	if err != nil {
 		switch {
 		case errors.Is(err, io.EOF):
@@ -120,7 +128,8 @@ func (v *GobusterVhost) PreRun(ctx context.Context, _ *libgobuster.Progress) err
 		}
 		return fmt.Errorf("unable to connect to %s: %w", v.options.URL, err)
 	}
-	v.abnormalBody = body
+	v.abnormalStatus = statusCode
+	v.abnormalLength = size
 	return nil
 }
 
@@ -167,10 +176,9 @@ func (v *GobusterVhost) ProcessWord(ctx context.Context, word string, progress *
 	var statusCode int
 	var size int64
 	var header http.Header
-	var body []byte
 	for i := 1; i <= tries; i++ {
 		var err error
-		statusCode, size, header, body, err = v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Host: subdomain, ReturnBody: true})
+		statusCode, size, header, _, err = v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Host: subdomain})
 		if err != nil {
 			// check if it's a timeout and if we should try again and try again
 			// otherwise the timeout error is raised
@@ -197,9 +205,13 @@ func (v *GobusterVhost) ProcessWord(ctx context.Context, word string, progress *
 		break
 	}
 
-	// subdomain must not match default vhost and non existent vhost
-	// or verbose mode is enabled
-	found := body != nil && !bytes.Equal(body, v.normalBody) && !bytes.Equal(body, v.abnormalBody)
+	// subdomain must not match the default vhost's or the non existent
+	// vhost's status code + length, same signal gobusterdir uses for its
+	// own wildcard detection, rather than an exact body comparison which
+	// breaks on any page with per-request-varying content
+	matchesNormal := statusCode == v.normalStatus && size == v.normalLength
+	matchesAbnormal := statusCode == v.abnormalStatus && size == v.abnormalLength
+	found := !matchesNormal && !matchesAbnormal
 	if found && !v.options.ExcludeLengthParsed.Contains(int(size)-hostnameLength) && !v.options.ExcludeStatusParsed.Contains(statusCode) {
 		r := Result{
 			Vhost:      subdomain,
