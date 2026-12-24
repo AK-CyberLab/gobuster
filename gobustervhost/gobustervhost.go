@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,13 +48,15 @@ func New(globalopts *libgobuster.Options, opts *OptionsVhost, logger *libgobuste
 	}
 
 	basicOptions := libgobuster.BasicHTTPOptions{
-		Proxy:           opts.Proxy,
-		Timeout:         opts.Timeout,
-		UserAgent:       opts.UserAgent,
-		NoTLSValidation: opts.NoTLSValidation,
-		RetryOnTimeout:  opts.RetryOnTimeout,
-		RetryAttempts:   opts.RetryAttempts,
-		TLSCertificate:  opts.TLSCertificate,
+		Proxy:            opts.Proxy,
+		Timeout:          opts.Timeout,
+		UserAgent:        opts.UserAgent,
+		NoTLSValidation:  opts.NoTLSValidation,
+		RetryOnTimeout:   opts.RetryOnTimeout,
+		RetryAttempts:    opts.RetryAttempts,
+		TLSCertificate:   opts.TLSCertificate,
+		LocalAddr:        opts.LocalAddr,
+		TLSRenegotiation: opts.TLSRenegotiation,
 	}
 
 	httpOpts := libgobuster.HTTPOptions{
@@ -65,6 +68,8 @@ func New(globalopts *libgobuster.Options, opts *OptionsVhost, logger *libgobuste
 		NoCanonicalizeHeaders: opts.NoCanonicalizeHeaders,
 		Cookies:               opts.Cookies,
 		Method:                opts.Method,
+		BodyOutputDir:         opts.BodyOutputDir,
+		RateLimitSleep:        opts.RateLimitSleep,
 	}
 
 	h, err := libgobuster.NewHTTPClient(&httpOpts, logger)
@@ -81,7 +86,7 @@ func (v *GobusterVhost) Name() string {
 }
 
 // PreRun is the pre run implementation of gobusterdir
-func (v *GobusterVhost) PreRun(ctx context.Context, _ *libgobuster.Progress) error {
+func (v *GobusterVhost) PreRun(ctx context.Context, pr *libgobuster.Progress) error {
 	// add trailing slash
 	if !strings.HasSuffix(v.options.URL.Path, "/") {
 		v.options.URL.Path = fmt.Sprintf("%s/", v.options.URL.Path)
@@ -99,7 +104,7 @@ func (v *GobusterVhost) PreRun(ctx context.Context, _ *libgobuster.Progress) err
 	// would never byte-match a one-time snapshot again, which would cause
 	// every single word to be reported as found. Status code + length is
 	// the same signal gobusterdir's own wildcard detection relies on.
-	statusCode, size, _, _, err := v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{})
+	statusCode, size, _, _, err := v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Progress: pr})
 	if err != nil {
 		switch {
 		case errors.Is(err, io.EOF):
@@ -116,7 +121,7 @@ func (v *GobusterVhost) PreRun(ctx context.Context, _ *libgobuster.Progress) err
 
 	// request non existent vhost to establish a baseline for the "not found" case
 	subdomain := fmt.Sprintf("%s.%s", uuid.New(), v.domain)
-	statusCode, size, _, _, err = v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Host: subdomain})
+	statusCode, size, _, _, err = v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Host: subdomain, Progress: pr})
 	if err != nil {
 		switch {
 		case errors.Is(err, io.EOF):
@@ -176,9 +181,10 @@ func (v *GobusterVhost) ProcessWord(ctx context.Context, word string, progress *
 	var statusCode int
 	var size int64
 	var header http.Header
+	var body []byte
 	for i := 1; i <= tries; i++ {
 		var err error
-		statusCode, size, header, _, err = v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Host: subdomain})
+		statusCode, size, header, body, err = v.http.Request(ctx, *v.options.URL, libgobuster.RequestOptions{Host: subdomain, ReturnBody: true})
 		if err != nil {
 			// check if it's a timeout and if we should try again and try again
 			// otherwise the timeout error is raised
@@ -203,6 +209,18 @@ func (v *GobusterVhost) ProcessWord(ctx context.Context, word string, progress *
 			}
 		}
 		break
+	}
+
+	if v.options.BodyOutputDir != "" && body != nil {
+		fname := libgobuster.SanitizeFilename(fmt.Sprintf("%s_%d.html", strings.Trim(word, "/"), statusCode))
+		fpath := filepath.Join(v.options.BodyOutputDir, fname)
+		err := os.WriteFile(fpath, body, 0o600) // nolint:gosec
+		if err != nil {
+			progress.MessageChan <- libgobuster.Message{
+				Level:   libgobuster.LevelError,
+				Message: fmt.Sprintf("Could not write body to file %s: %v", fpath, err),
+			}
+		}
 	}
 
 	// subdomain must not match the default vhost's or the non existent
@@ -300,6 +318,12 @@ func (v *GobusterVhost) GetConfigString() (string, error) {
 
 	if o.Username != "" {
 		if _, err := fmt.Fprintf(tw, "[+] Auth User:\t%s\n", o.Username); err != nil {
+			return "", err
+		}
+	}
+
+	if o.RateLimitSleep > 0 {
+		if _, err := fmt.Fprintf(tw, "[+] Rate limit sleep:\t%s\n", o.RateLimitSleep); err != nil {
 			return "", err
 		}
 	}
